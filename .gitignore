@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# TLA+ / TLC runtime artifacts
+tla/states/
+tla/*.toolbox/
+*.old
+*.dump
+
+# Experiment traces and generated outputs (keep directory via .gitkeep)
+*.jsonl
+results/*.png
+results/*.csv
+results/*.jsonl
+!results/.gitkeep
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
