@@ -1,6 +1,6 @@
 # LamportKV Joint Technical Report (Builder & Verifier)
 
-**Course:** CSC 3351 — Operating Systems (Honors Project), Fall 2026  
+**Course:** CSC 3351 Operating Systems (Honors Project), Fall 2026  
 **Instructor:** Dr. Amine Abouomar  
 **Repository:** `csc3351-lamportkv`  
 **Author & Role Disclosure:** Solo implementation covering **both Builder and Verifier responsibilities** end-to-end.
