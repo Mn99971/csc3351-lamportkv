@@ -1,6 +1,6 @@
-# LamportKV — Individual Postmortem & Reflection
+# LamportKV  Individual Postmortem & Reflection
 
-**Course:** CSC 3351 — Operating Systems (Honors Project), Fall 2026  
+**Course:** CSC 3351  Operating Systems (Honors Project), Fall 2026  
 **Instructor:** Dr. Amine Abouomar  
 **Repository:** `csc3351-lamportkv`  
 **Author:** Solo contributor covering **both Builder and Verifier roles**
