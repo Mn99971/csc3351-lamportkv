@@ -1,4 +1,4 @@
-# LamportKV — CSC 3351 Operating Systems Honors Project
+# LamportKV CSC 3351 Operating Systems Honors Project
 
 Solo implementation covering **both Builder and Verifier responsibilities**:
 - **Builder:** Lamport logical clocks, structured causal JSONL tracing, Single-Decree & Multi-Paxos replicated KV store over `asyncio` TCP sockets, CLI node/client drivers, and a fault-injection harness.
