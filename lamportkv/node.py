@@ -332,6 +332,8 @@ class LamportKVNode:
                 return self._applied_requests[req_key]
 
             while time.monotonic() < deadline:
+                if command.req_id and req_key in self._applied_requests:
+                    return self._applied_requests[req_key]
                 if not self._running:
                     raise RuntimeError(f"Node {self._node_id} stopped during proposal")
 
@@ -377,9 +379,15 @@ class LamportKVNode:
                     self._remove_waiter(slot_num, waiter)
                     self._nack_events.pop(slot_num, None)
 
+                if command.req_id and req_key in self._applied_requests:
+                    return self._applied_requests[req_key]
+
                 # Back off slightly with jitter on Nack or timeout before retrying.
                 backoff = min(0.05, max(0.01, deadline - time.monotonic()))
                 await asyncio.sleep(random.uniform(0.005, backoff))
+
+            if command.req_id and req_key in self._applied_requests:
+                return self._applied_requests[req_key]
 
         raise TimeoutError(
             f"Node {self._node_id} timed out proposing {command.op}({command.key!r}) "
@@ -515,7 +523,11 @@ class LamportKVNode:
 
     async def _handle_client_request(self, msg: dict[str, Any]) -> dict[str, Any]:
         remote_ts = msg.get("lamport_ts")
-        if isinstance(remote_ts, int) and remote_ts >= 0:
+        if (
+            isinstance(remote_ts, int)
+            and not isinstance(remote_ts, bool)
+            and remote_ts >= 0
+        ):
             self._trace.log_receive(
                 remote_ts=remote_ts,
                 payload={
@@ -537,9 +549,26 @@ class LamportKVNode:
                 },
             )
 
+        def _client_error_ts(err: str) -> int:
+            if self._running:
+                ev = self._trace.log_send(
+                    {
+                        "ok": False,
+                        "error": err,
+                        "op": msg.get("op"),
+                        "key": msg.get("key"),
+                        "client_id": msg.get("client_id", ""),
+                        "req_id": msg.get("req_id", ""),
+                    },
+                    event_type=EventType.CLIENT_RESPONSE,
+                )
+                return ev.lamport_ts
+            return self._clock.send_event()
+
         allow_non_leader = bool(msg.get("allow_non_leader", False))
         if self._leader_id != self._node_id and not allow_non_leader:
             leader_addr = self._peer_addrs.get(self._leader_id)
+            resp_ts = _client_error_ts("not_leader")
             return {
                 "ok": False,
                 "value": None,
@@ -549,7 +578,7 @@ class LamportKVNode:
                 "leader_addr": (
                     f"{leader_addr[0]}:{leader_addr[1]}" if leader_addr else None
                 ),
-                "lamport_ts": self._clock.time,
+                "lamport_ts": resp_ts,
                 "error": "not_leader",
             }
 
@@ -565,28 +594,32 @@ class LamportKVNode:
                 req_id=str(msg.get("req_id", "")),
             )
         except (KeyError, ValueError) as exc:
+            err_msg = f"invalid_command: {exc}"
+            resp_ts = _client_error_ts(err_msg)
             return {
                 "ok": False,
                 "value": None,
                 "slot": None,
                 "node_id": self._node_id,
                 "leader_id": self._leader_id,
-                "lamport_ts": self._clock.time,
-                "error": f"invalid_command: {exc}",
+                "lamport_ts": resp_ts,
+                "error": err_msg,
             }
 
         timeout = float(msg.get("timeout", 5.0))
         try:
             slot_num, result = await self.propose_command(cmd, timeout=timeout)
         except Exception as exc:
+            err_msg = str(exc)
+            resp_ts = _client_error_ts(err_msg)
             return {
                 "ok": False,
                 "value": None,
                 "slot": None,
                 "node_id": self._node_id,
                 "leader_id": self._leader_id,
-                "lamport_ts": self._clock.time,
-                "error": str(exc),
+                "lamport_ts": resp_ts,
+                "error": err_msg,
             }
 
         resp_ev = self._trace.log_send(

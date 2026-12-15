@@ -11,7 +11,7 @@
  *   conflicting value `v1 # v2`.
  *
  * Running TLC with `SingleDecreePaxos_Buggy.cfg` produces a short counterexample
- * trace (~9-10 states) where `Chosen = {v1, v2}`, violating `Agreement` while
+ * trace (13 states) where `Chosen = {v1, v2}`, violating `Agreement` while
  * `TypeOK` and `Validity` still hold.
  *)
 EXTENDS Integers, FiniteSets

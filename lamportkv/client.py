@@ -186,7 +186,7 @@ class LamportKVClient:
     ) -> OperationRecord:
         self._seq += 1
         req_id = f"{self._client_id}-{self._seq}"
-        invoke_ts = self._clock.send_event()
+        invoke_ts: int | None = None
         invoke_ns = time.time_ns()
 
         last_error: str | None = None
@@ -200,6 +200,9 @@ class LamportKVClient:
             while idx < len(candidates):
                 addr = candidates[idx]
                 idx += 1
+                send_ts = self._clock.send_event()
+                if invoke_ts is None:
+                    invoke_ts = send_ts
                 payload = {
                     "kind": "client_req",
                     "op": op,
@@ -207,7 +210,7 @@ class LamportKVClient:
                     "value": value,
                     "client_id": self._client_id,
                     "req_id": req_id,
-                    "lamport_ts": invoke_ts,
+                    "lamport_ts": send_ts,
                     "allow_non_leader": allow_non_leader,
                     "timeout": self._timeout,
                 }
@@ -223,13 +226,15 @@ class LamportKVClient:
                     continue
 
                 resp_remote_ts = resp.get("lamport_ts")
+                resp_ts = (
+                    self._clock.on_receive(int(resp_remote_ts))
+                    if isinstance(resp_remote_ts, int)
+                    and not isinstance(resp_remote_ts, bool)
+                    and resp_remote_ts >= 0
+                    else self._clock.tick()
+                )
                 if resp.get("ok"):
                     self._preferred_addr = addr
-                    resp_ts = (
-                        self._clock.on_receive(int(resp_remote_ts))
-                        if isinstance(resp_remote_ts, int) and resp_remote_ts >= 0
-                        else self._clock.tick()
-                    )
                     record = OperationRecord(
                         client_id=self._client_id,
                         req_id=req_id,
@@ -288,7 +293,7 @@ class LamportKVClient:
             error=last_error or "all_nodes_failed",
             invoke_time_ns=invoke_ns,
             response_time_ns=time.time_ns(),
-            invoke_lamport_ts=invoke_ts,
+            invoke_lamport_ts=invoke_ts if invoke_ts is not None else fail_ts,
             response_lamport_ts=fail_ts,
         )
         self._history.append(record)

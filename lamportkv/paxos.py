@@ -471,7 +471,7 @@ class MultiPaxosEngine:
         self, slot: SlotState, ballot: Ballot
     ) -> list[PaxosMessage]:
         """Apply this node's own Phase 1b acceptor step for a self-initiated prepare."""
-        if slot.max_bal is None or ballot > slot.max_bal:
+        if slot.max_bal is None or ballot >= slot.max_bal:
             slot.max_bal = ballot
             self._trace.log_local(
                 EventType.PAXOS_PROMISE,
@@ -502,7 +502,9 @@ class MultiPaxosEngine:
         if msg.ballot.round_num > self._highest_round:
             self._highest_round = msg.ballot.round_num
 
-        if slot.max_bal is None or msg.ballot > slot.max_bal:
+        # Handle duplicate Prepare for the same ballot idempotently (>= does not
+        # weaken max_bal because distinct proposers never share a ballot).
+        if slot.max_bal is None or msg.ballot >= slot.max_bal:
             slot.max_bal = msg.ballot
             ev = self._trace.log_receive(
                 remote_ts=msg.lamport_ts,
@@ -534,7 +536,7 @@ class MultiPaxosEngine:
                 )
             ]
 
-        # Reject stale Prepare (ballot <= max_bal) with a Nack carrying max_bal.
+        # Reject stale Prepare (ballot < max_bal) with a Nack carrying max_bal.
         ev = self._trace.log_receive(
             remote_ts=msg.lamport_ts,
             payload={
@@ -777,15 +779,16 @@ class MultiPaxosEngine:
         voters = slot.accepted_by.setdefault(ballot, {})
         voters[from_node] = command
 
+        matching_voters = [node for node, cmd in voters.items() if cmd == command]
+        if len(matching_voters) < self._quorum_size:
+            return []
+
         if slot.committed:
             if slot.committed_cmd != command:
                 raise RuntimeError(
                     f"Paxos Agreement violation on slot {slot.slot_num}: "
-                    f"committed {slot.committed_cmd} vs accepted {command}"
+                    f"committed {slot.committed_cmd} vs quorum-accepted {command}"
                 )
-            return []
-
-        if len(voters) < self._quorum_size:
             return []
 
         slot.committed = True
@@ -797,7 +800,7 @@ class MultiPaxosEngine:
                 "slot": slot.slot_num,
                 "ballot": ballot.to_dict(),
                 "cmd": command.to_dict(),
-                "quorum": sorted(voters.keys()),
+                "quorum": sorted(matching_voters),
             },
             event_type=EventType.PAXOS_DECIDE,
         )
@@ -891,10 +894,13 @@ class MultiPaxosEngine:
             sender_event_id=msg.sender_event_id,
         )
 
+        # Only trigger proposer retry when a strictly higher ballot rejected us
+        # (ignore stale or same-ballot nacks).
         if (
             self._on_nack is not None
             and msg.highest_bal is not None
             and slot.proposing_bal == msg.ballot
+            and msg.highest_bal > msg.ballot
         ):
             self._on_nack(msg.slot_num, msg.ballot, msg.highest_bal)
         return []

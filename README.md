@@ -29,7 +29,7 @@ csc3351-lamportkv/
 │   ├── test_trace.py         # Unit tests for TraceLogger, JSONL I/O & causal verifier
 │   └── test_paxos_cluster.py # Single-decree safety + 3/5-node TCP + fault-injection tests
 ├── docs/
-│   ├── joint_report.md       # Starter outline (solo builder + verifier)
+│   ├── joint_report.md       # Complete technical report (solo builder + verifier)
 │   └── individual_postmortem.md
 ├── results/                  # Generated CSVs, PNG charts, and trace outputs
 └── pyproject.toml

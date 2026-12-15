@@ -143,6 +143,133 @@ class TestSingleDecreeAndMultiPaxosEngine(unittest.TestCase):
             {"n1": ("127.0.0.1", 9001), "n3": ("127.0.0.1", 9003)},
         )
 
+    def test_delayed_minority_accepted_on_committed_slot_does_not_crash(self) -> None:
+        node = MultiPaxosEngine("n1", ["n2", "n3"])
+        cmd_old = KVCommand(op="put", key="k", value="v1", client_id="c1", req_id="r1")
+        cmd_win = KVCommand(op="put", key="k", value="v2", client_id="c2", req_id="r2")
+
+        # Slot 1 commits cmd_win at higher ballot (2, n2).
+        node.handle_message(
+            PaxosMessage(
+                msg_type="decide",
+                slot_num=1,
+                ballot=Ballot(2, "n2"),
+                from_node="n2",
+                to_node="n1",
+                command=cmd_win,
+                lamport_ts=5,
+            )
+        )
+        self.assertEqual(node.kv_snapshot, {"k": "v2"})
+
+        # A single delayed minority Accepted from older ballot (1, n1) must be
+        # safely ignored rather than raising a false Agreement violation.
+        replies = node.handle_message(
+            PaxosMessage(
+                msg_type="accepted",
+                slot_num=1,
+                ballot=Ballot(1, "n1"),
+                from_node="n3",
+                to_node="n1",
+                command=cmd_old,
+                lamport_ts=6,
+            )
+        )
+        self.assertEqual(replies, [])
+        self.assertEqual(node.get_slot(1).committed_cmd, cmd_win)
+        self.assertEqual(node.kv_snapshot, {"k": "v2"})
+
+        # Only an actual conflicting quorum of Accepted votes should raise.
+        with self.assertRaises(RuntimeError):
+            node.handle_message(
+                PaxosMessage(
+                    msg_type="accepted",
+                    slot_num=1,
+                    ballot=Ballot(1, "n1"),
+                    from_node="n2",
+                    to_node="n1",
+                    command=cmd_old,
+                    lamport_ts=7,
+                )
+            )
+
+    def test_phase1b_nack_duplicate_prepare_and_ballot_advancement(self) -> None:
+        acceptor = MultiPaxosEngine("n2", ["n1", "n3"])
+        b_high = Ballot(2, "n3")
+        b_low = Ballot(1, "n1")
+
+        # First Prepare(2, n3) -> Promise.
+        r1 = acceptor.handle_message(
+            PaxosMessage(
+                msg_type="prepare",
+                slot_num=1,
+                ballot=b_high,
+                from_node="n3",
+                to_node="n2",
+                lamport_ts=1,
+            )
+        )
+        self.assertEqual(len(r1), 1)
+        self.assertEqual(r1[0].msg_type, "promise")
+
+        # Duplicate Prepare(2, n3) == max_bal -> idempotent Promise (not Nack).
+        r_dup = acceptor.handle_message(
+            PaxosMessage(
+                msg_type="prepare",
+                slot_num=1,
+                ballot=b_high,
+                from_node="n3",
+                to_node="n2",
+                lamport_ts=2,
+            )
+        )
+        self.assertEqual(len(r_dup), 1)
+        self.assertEqual(r_dup[0].msg_type, "promise")
+
+        # Strictly lower Prepare(1, n1) < max_bal -> Nack carrying highest_bal=(2, n3).
+        r_nack = acceptor.handle_message(
+            PaxosMessage(
+                msg_type="prepare",
+                slot_num=1,
+                ballot=b_low,
+                from_node="n1",
+                to_node="n2",
+                lamport_ts=3,
+            )
+        )
+        self.assertEqual(len(r_nack), 1)
+        self.assertEqual(r_nack[0].msg_type, "nack")
+        self.assertEqual(r_nack[0].highest_bal, b_high)
+
+        # Proposer ignores same-ballot nacks, reacts to higher-ballot nacks,
+        # and advances next_ballot_for_slot strictly past highest_bal.
+        nacks_seen: list[tuple[int, Ballot, Ballot]] = []
+        proposer = MultiPaxosEngine(
+            "n1",
+            ["n2", "n3"],
+            on_nack=lambda s, rej, hi: nacks_seen.append((s, rej, hi)),
+        )
+        cmd = KVCommand(op="put", key="x", value="1", client_id="c1", req_id="r1")
+        proposer.start_proposal(1, cmd, ballot=b_low)
+
+        proposer.handle_message(
+            PaxosMessage(
+                msg_type="nack",
+                slot_num=1,
+                ballot=b_low,
+                from_node="n2",
+                to_node="n1",
+                highest_bal=b_low,
+                lamport_ts=4,
+            )
+        )
+        self.assertEqual(nacks_seen, [])
+
+        proposer.handle_message(r_nack[0])
+        self.assertEqual(nacks_seen, [(1, b_low, b_high)])
+        self.assertEqual(proposer.get_slot(1).rejected_higher_bal, b_high)
+        self.assertEqual(proposer.next_ballot_for_slot(1), Ballot(3, "n1"))
+
 
 class TestPaxosClusterIntegration(unittest.IsolatedAsyncioTestCase):
     """Real asyncio TCP cluster integration tests on ephemeral ports."""
@@ -298,6 +425,111 @@ class TestPaxosClusterIntegration(unittest.IsolatedAsyncioTestCase):
                 for node in nodes:
                     self.assertEqual(node.engine.quorum_size, 3)
                     self.assertEqual(node.engine.kv_snapshot, {"cluster": "5-nodes"})
+            finally:
+                for node in nodes:
+                    await node.stop()
+
+            merged = merge_traces(trace_paths)
+            self.assertEqual(verify_clock_condition(merged, strict_deps=True), [])
+
+    async def test_propose_command_retry_deduplicates_already_applied_request(self) -> None:
+        node = LamportKVNode("n1", host="127.0.0.1", port=0, peer_ids=("n1", "n2", "n3"))
+        await node.start()
+        try:
+            cmd = KVCommand(op="put", key="dedup", value="v1", client_id="c1", req_id="req-1")
+            propose_task = asyncio.create_task(
+                node.propose_command(cmd, timeout=2.0, round_timeout=0.05)
+            )
+            # Let round 1 start on slot 1 with ballot (1, n1).
+            await asyncio.sleep(0.01)
+            self.assertEqual(node.engine.get_slot(1).proposing_bal, Ballot(1, "n1"))
+
+            # Trigger a higher-ballot Nack to force propose_command into retry backoff.
+            node.engine.handle_message(
+                PaxosMessage(
+                    msg_type="nack",
+                    slot_num=1,
+                    ballot=Ballot(1, "n1"),
+                    from_node="n2",
+                    to_node="n1",
+                    highest_bal=Ballot(2, "n2"),
+                    lamport_ts=10,
+                )
+            )
+            # Yield once so nack_event wakes propose_command and enters backoff sleep.
+            await asyncio.sleep(0.002)
+
+            # Now slot 1 commits & applies the same command while propose_command is retrying.
+            node.engine.handle_message(
+                PaxosMessage(
+                    msg_type="decide",
+                    slot_num=1,
+                    ballot=Ballot(2, "n2"),
+                    from_node="n2",
+                    to_node="n1",
+                    command=cmd,
+                    lamport_ts=11,
+                )
+            )
+
+            slot_num, result = await propose_task
+            self.assertEqual(slot_num, 1)
+            self.assertEqual(result, "v1")
+            self.assertEqual(node.engine.next_apply_slot, 2)
+            # Must NOT have re-proposed cmd into slot 2!
+            self.assertEqual([e.slot_num for e in node.engine.committed_log()], [1])
+            self.assertNotIn(2, node.engine._slots)
+        finally:
+            await node.stop()
+
+    async def test_redirect_and_error_responses_advance_lamport_clocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nodes, addr_map, trace_paths = await self._start_cluster(
+                ("n1", "n2", "n3"), Path(tmp)
+            )
+            n1, n2, _ = nodes
+            try:
+                # Advance n2's clock so a redirect response forces client IR2 catch-up.
+                for _ in range(10):
+                    n2.trace.log_local(EventType.LOCAL, {"step": "advance"})
+                n2_before = n2.clock.time
+
+                # Point client at follower n2 first to force a not_leader redirect to n1.
+                client = LamportKVClient(
+                    [addr_map["n2"], addr_map["n3"], addr_map["n1"]],
+                    client_id="clock-client",
+                )
+                rec = await client.put("k", "v")
+                self.assertTrue(rec.ok)
+                self.assertEqual(rec.target_node, "n1")
+                self.assertEqual(rec.invoke_lamport_ts, 1)
+
+                # Follower n2 must have recorded CLIENT_INVOKE and CLIENT_RESPONSE (not_leader)
+                # with strictly increasing timestamps (IR1 on error reply).
+                n2_client_events = [
+                    ev
+                    for ev in n2.trace.events
+                    if ev.event_type
+                    in (str(EventType.CLIENT_INVOKE), str(EventType.CLIENT_RESPONSE))
+                ]
+                self.assertEqual(len(n2_client_events), 2)
+                self.assertEqual(n2_client_events[0].event_type, str(EventType.CLIENT_INVOKE))
+                self.assertEqual(n2_client_events[1].event_type, str(EventType.CLIENT_RESPONSE))
+                self.assertEqual(n2_client_events[1].payload.get("error"), "not_leader")
+                self.assertGreater(n2_client_events[0].lamport_ts, n2_before)
+                self.assertGreater(
+                    n2_client_events[1].lamport_ts, n2_client_events[0].lamport_ts
+                )
+
+                # Client must have applied IR2 on n2's redirect and IR1 on retry to n1,
+                # so n1's CLIENT_INVOKE strictly exceeds n2's redirect CLIENT_RESPONSE.
+                n1_invoke = next(
+                    ev
+                    for ev in n1.trace.events
+                    if ev.event_type == str(EventType.CLIENT_INVOKE)
+                )
+                self.assertGreater(n1_invoke.lamport_ts, n2_client_events[1].lamport_ts)
+                self.assertGreater(rec.response_lamport_ts, n1_invoke.lamport_ts)
             finally:
                 for node in nodes:
                     await node.stop()
